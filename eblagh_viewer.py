@@ -2097,7 +2097,7 @@ class CaseListState:
 # حالت‌های سامانه لیست پرونده‌ها طبق درخواست واقعی سامانه:
 # فعال (مختومه نشده) = ArchivedCase=false, LiveCase=true
 # مختومه شده = ArchivedCase=true, LiveCase=false
-# هر دو = ArchivedCase=true, LiveCase=true
+# کل پرونده‌ها = ArchivedCase=true, LiveCase=true
 CASELIST_MODES = {
     "active": {"archived": False, "live": True},
     "archived": {"archived": True, "live": False},
@@ -2106,7 +2106,7 @@ CASELIST_MODES = {
 CASELIST_MODE_LABELS = {
     "active": "مختومه نشده‌ها",
     "archived": "مختومه شده‌ها",
-    "both": "هر دو",
+    "both": "کل پرونده‌ها",
 }
 
 
@@ -2786,7 +2786,7 @@ def _looks_like_login(res, needle="Authenticate"):
 def caselist_fetch(from_date, to_date, page_size=100, page_number=1, mode="active"):
     """دریافت لیست پرونده‌ها از سامانه (طبق درخواست واقعی GetCaseListForLawyer).
 
-    mode: active = مختومه نشده‌ها، archived = مختومه شده‌ها، both = هر دو
+    mode: active = مختومه نشده‌ها، archived = مختومه شده‌ها، both = کل پرونده‌ها
     هر صفحه حداکثر ۱۰۰ پرونده دارد و سامانه تعداد کل را در TotalCount می‌دهد.
     """
     from_date = normalize_digits(from_date).strip().replace("-", "/")
@@ -3292,6 +3292,8 @@ def auto_refresh_cache(force=False):
                               rng.get("to", ENOTICE_VIEW.get("to", "")), None)
     if ok:
         docs = ENOTICE_CACHE.get("docs") or []
+        for d in docs:
+            d.pop("__from_viewed_query", None)
         new_ids = [_enotice_key(d) for d in docs if d.get("is_new")]
         site_new_count = ENOTICE_CACHE.get("new_count")
         res2 = {"ok": True, "items": docs,
@@ -3814,6 +3816,11 @@ def enotice_refresh(force=False, view_from="", view_to="", search=None):
         if data is None:
             last_err = err
         else:
+            # Tag docs from the viewed-query so they are never marked as new
+            is_viewed = date_keys[0] == "ViewDateFrom"
+            for doc in data.get("DocumentList") or []:
+                if isinstance(doc, dict):
+                    doc["__from_viewed_query"] = is_viewed
             results.append(data)
     if not results:
         ENOTICE_CACHE["error"] = last_err
@@ -3826,9 +3833,15 @@ def enotice_refresh(force=False, view_from="", view_to="", search=None):
             if not key_id or key_id in seen:
                 continue
             seen.add(key_id)
-            docs.append(_enotice_brief(doc))
+            brief = _enotice_brief(doc)
+            brief["__from_viewed_query"] = bool(doc.get("__from_viewed_query"))
+            docs.append(brief)
     docs.sort(key=lambda d: (d.get("web_date") or "", d.get("object_id") or 0), reverse=True)
     _enotice_flag_new(docs)
+    # ابلاغ‌های دریافتی از کوئری «مشاهده‌شده» هرگز به‌عنوان «جدید» نمایش داده نمی‌شوند
+    for d in docs:
+        if d.get("__from_viewed_query"):
+            d["is_new"] = False
     new_count = len([d for d in docs if d.get("is_new")])
     if not any(criteria_extra.values()):
         new_docs, new_total, _new_err = enotice_new_docs()
@@ -3839,11 +3852,14 @@ def enotice_refresh(force=False, view_from="", view_to="", search=None):
             by_key = {}
             for d in docs:
                 by_key[_enotice_key(d)] = d
-                d["is_new"] = _enotice_key(d) in new_keys
+                if d.get("__from_viewed_query"):
+                    d["is_new"] = False
+                else:
+                    d["is_new"] = _enotice_key(d) in new_keys
             for nd in new_docs:
                 k = _enotice_key(nd)
                 if not k or k in by_key:
-                    if k in by_key:
+                    if k in by_key and not by_key[k].get("__from_viewed_query"):
                         by_key[k]["is_new"] = True
                     continue
                 docs.append(nd)
@@ -3866,6 +3882,7 @@ def enotice_list(view_from="", view_to="", search=None, force=False):
                      if isinstance(d, dict)]
             for _d in items:
                 _d.pop("is_new", None)
+                _d.pop("__from_viewed_query", None)
             new_ids = _enotice_flag_new(items)
             out = dict(res)
             out.update({"ok": True, "items": items, "new_ids": new_ids, "new_count": len(new_ids),
@@ -3878,6 +3895,9 @@ def enotice_list(view_from="", view_to="", search=None, force=False):
         return {"ok": False, "error": str(err or "خطا") + hint, "cached": False,
                 "saved_at_str": saved.get("saved_at_str", "") if isinstance(saved, dict) else ""}
     docs = ENOTICE_CACHE["docs"]
+    # Remove internal flags before sending to client
+    for d in docs:
+        d.pop("__from_viewed_query", None)
     new_ids = [_enotice_key(d) for d in docs if d.get("is_new")]
     site_new_count = ENOTICE_CACHE.get("new_count")
     result = {"ok": True,
@@ -5104,7 +5124,8 @@ footer{text-align:center;color:var(--text-3);font-size:12px;margin-top:34px;padd
 .busy-card .logo img{width:100%;height:100%;object-fit:cover}
 .busy-spin{width:30px;height:30px;border:3px solid rgba(76,110,245,.2);border-top-color:var(--accent);border-radius:50%;margin:0 auto 12px;animation:spin .8s linear infinite}
 .busy-text{font-size:13.5px;font-weight:800;color:var(--text);line-height:1.9}
-.busy-sub{font-size:11.5px;color:var(--text-3);margin-top:4px}
+.busy-sub{font-size:11.5px;color:var(--text-3);margin-top:4px;transition:color .3s}
+.busy-sub.warn{color:var(--warn-text);font-weight:700}
 .busy-progress{height:6px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:14px}
 .busy-progress i{display:block;height:100%;width:38%;background:linear-gradient(90deg,var(--accent),var(--accent-2));border-radius:999px;animation:busySlide 1.2s ease-in-out infinite}
 @keyframes busySlide{0%{transform:translateX(120%)}100%{transform:translateX(-280%)}}
@@ -5326,7 +5347,7 @@ COMMON_JS = r"""
   // اعمال سریع اندازه ذخیره‌شده قبل از پاسخ سرور
   try { window.cApplyScale(parseFloat(localStorage.getItem(SCALE_KEY) || '1')); } catch(e) {}
 
-  var busyEl, busyText, busySub;
+  var busyEl, busyText, busySub, busyTimer, busyStart;
   window.busyShow = function(text, sub){
     busyEl = busyEl || document.getElementById('appBusy');
     busyText = busyText || document.getElementById('appBusyText');
@@ -5334,9 +5355,26 @@ COMMON_JS = r"""
     if (busyText) busyText.textContent = text || 'در حال بارگذاری...';
     if (busySub) busySub.textContent = sub || 'لطفاً صبر کنید';
     if (busyEl) busyEl.classList.remove('hidden');
+    // نمایش elapsed time و هشدار برای عملیات طولانی
+    busyStart = Date.now();
+    if (busyTimer) clearInterval(busyTimer);
+    var subEl = document.getElementById('appBusySub');
+    busyTimer = setInterval(function(){
+      var elapsed = Math.floor((Date.now() - busyStart) / 1000);
+      if (elapsed >= 20 && subEl) {
+        subEl.textContent = '⏳ عملیات طولانی شده است (' + elapsed + ' ثانیه). لطفاً اتصال اینترنت را بررسی کنید.';
+        subEl.classList.add('warn');
+      } else if (elapsed >= 5 && subEl) {
+        subEl.textContent = 'در حال دریافت اطلاعات از سامانه... (' + elapsed + ' ثانیه)';
+        subEl.classList.remove('warn');
+      }
+    }, 1000);
   };
   window.busyHide = function(){
     busyEl = busyEl || document.getElementById('appBusy');
+    if (busyTimer) { clearInterval(busyTimer); busyTimer = null; }
+    var subEl = document.getElementById('appBusySub');
+    if (subEl) { subEl.classList.remove('warn'); subEl.textContent = 'لطفاً صبر کنید'; }
     if (busyEl) busyEl.classList.add('hidden');
   };
   window.cRefreshUserPrefs = async function(){
@@ -5709,13 +5747,13 @@ __BASE_CSS__
 
   <div class="step hidden" id="fetchStep">
     <h2><span class="step-num">2</span>دریافت لیست پرونده‌ها</h2>
-    <p>ورود به سامانه لیست پرونده‌ها انجام شد. در اولین اجرا، پرونده‌های <b>مختومه نشده</b> ۳ سال اخیر به‌طور خودکار دریافت می‌شود. حالت پیش‌فرض «مختومه نشده‌ها» است. بعد می‌توانید مختومه شده‌ها یا هر دو را انتخاب کنید و دوباره دریافت را اجرا کنید. هر صفحه حداکثر ۱۰۰ پرونده دارد و صفحه‌های بعدی را در صفحه «لیست پرونده‌ها» ببینید.</p>
+    <p>ورود به سامانه لیست پرونده‌ها انجام شد. در اولین اجرا، پرونده‌های <b>مختومه نشده</b> ۳ سال اخیر به‌طور خودکار دریافت می‌شود. حالت پیش‌فرض «مختومه نشده‌ها» است. بعد می‌توانید مختومه شده‌ها یا کل پرونده‌ها را انتخاب کنید و دوباره دریافت را اجرا کنید. هر صفحه حداکثر ۱۰۰ پرونده دارد و صفحه‌های بعدی را در صفحه «لیست پرونده‌ها» ببینید.</p>
     <p>ℹ️ تذکر: در صورت باز شدن جزییات هر پرونده، اطلاعات آن (وقت نظارت و وقت رسیدگی) در تقویم ثبت می‌شود.</p>
     <div class="form-row">
-      <div class="field"><label>نوع پرونده</label><select id="clMode" style="width:190px">
+      <div class="field"><label>نوع پرونده</label><select class="mini" id="clMode" style="width:190px">
         <option value="active" selected>مختومه نشده‌ها</option>
         <option value="archived">مختومه شده‌ها</option>
-        <option value="both">هر دو</option>
+        <option value="both">کل پرونده‌ها</option>
       </select></div>
       <div class="field"><label>از تاریخ</label><input id="clFrom"></div>
       <div class="field"><label>تا تاریخ</label><input id="clTo"></div>
@@ -6389,7 +6427,7 @@ __BASE_CSS__
     <select class="mini" id="modeSel" title="نوع پرونده">
       <option value="active">مختومه نشده‌ها</option>
       <option value="archived">مختومه شده‌ها</option>
-      <option value="both">هر دو</option>
+      <option value="both">کل پرونده‌ها</option>
     </select>
     <span class="hint" id="rangeHint"></span>
   </div>
@@ -6770,7 +6808,7 @@ function showNotices(){document.getElementById('noticeOverlay').classList.remove
 function closeNotices(){document.getElementById('noticeOverlay').classList.add('hidden');document.body.style.overflow=''}
 function noticeBack(){
   const l=NOTICES.lastList;
-  if(l&&l.back) renderNoticeList(l.items,l.title,l.showCase,false);
+  if(l) renderNoticeList(l.items,l.title,l.showCase,l.back,l.range);
 }
 const CASE_ATT={items:[],data:{},current:null};
 function casePrintNotice(dl){
