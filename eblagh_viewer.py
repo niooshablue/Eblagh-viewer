@@ -56,53 +56,22 @@ try:
 except ImportError:
     jdatetime = None
 
+# --- License settings -------------------------------------------------------
+LICENSE_SERVER = "https://alirezarouhani.ir"
+PRODUCT_CODE = ""
+PUBLIC_KEY_N_HEX = ""
+PUBLIC_KEY_E_HEX = "010001"
+FILE_KEY_B64 = "H5SICXHxC1tLJOn6aWz/9P9PWtry5pLE6TceQ5mQhyk="
+TLS_PIN_SHA256 = ""
+
 CASELIST_LOGIN_URL = "https://resultcase.adliran.ir/ResultCase/CaseListForLawyer"
 CASELIST_HOST = "resultcase.adliran.ir"
 SSO_HOST = "iehraz.adliran.ir"
 SSO_BASE = "https://" + SSO_HOST
-# --- License settings -------------------------------------------------------
-# راهنما: LICENSE-SETUP.txt
-# مقادیر زیر از فایل license_config.json کنار برنامه (یا کنار exe) خوانده
-# می‌شود. متغیر محیطی فقط برای تست است. وقتی فایل باشد، مقدار فایل برنده است.
-# اگر PRODUCT_CODE یا PUBLIC_KEY_N_HEX خالی باشد، برنامه بدون لایسنس می‌ماند
-# و فعال‌سازی کار نمی‌کند. کلید خصوصی هرگز در برنامه نیست.
-def _load_license_config():
-    cfg = {}
-    here = Path(__file__).resolve().parent
-    if getattr(sys, "frozen", False):
-        here = Path(sys.executable).resolve().parent
-    for cand in (here / "license_config.json",
-                 Path(os.getcwd()) / "license_config.json"):
-        try:
-            data = json.loads(cand.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                cfg = data
-                break
-        except Exception:
-            pass
-    return cfg
-
-
-_LIC_CFG = _load_license_config()
-LICENSE_SERVER = str(_LIC_CFG.get("license_server") or
-                     os.environ.get("EBLAGH_LICENSE_SERVER") or
-                     "https://alirezarouhani.ir").strip().rstrip("/") or \
-    "https://alirezarouhani.ir"
-PRODUCT_CODE = str(_LIC_CFG.get("product_code") or
-                   os.environ.get("EBLAGH_PRODUCT_CODE") or "").strip()
-PUBLIC_KEY_N_HEX = str(_LIC_CFG.get("public_key_n_hex") or
-                       os.environ.get("EBLAGH_LICENSE_PUBLIC_N") or "").strip()
-PUBLIC_KEY_E_HEX = str(_LIC_CFG.get("public_key_e_hex") or
-                       os.environ.get("EBLAGH_LICENSE_PUBLIC_E") or "010001").strip()
-FILE_KEY_B64 = str(_LIC_CFG.get("file_key_b64") or
-                   "H5SICXHxC1tLJOn6aWz/9P9PWtry5pLE6TceQ5mQhyk=").strip()
 EXPIRY_WARN_DAYS = 7
 OFFLINE_CHECK_SECONDS = 24 * 3600  # اگر تا این مدت چک آنلاین موفق نبود، قفل
 LICENSE_CHECK_SECONDS = 600        # وقتی سرور در دسترس است، هر ۱۰ دقیقه لایسنس بررسی و بروز می‌شود
 CLOCK_SKEW_SECONDS = 3600
-# اختیاری: اثر انگشت SHA-256 گواهی سرور لایسنس (برای جلوگیری از جایگزینی گواهی)
-TLS_PIN_SHA256 = str(_LIC_CFG.get("tls_pin_sha256") or
-                     os.environ.get("EBLAGH_LICENSE_TLS_PIN") or "").strip().lower()
 # مهلت آفلاین: اگر تا این مدت چک آنلاین موفق نبود، برنامه قفل می‌شود.
 OFFLINE_LIMIT_SECONDS = 24 * 3600
 LICENSE_NET_LOCK = threading.Lock()
@@ -4786,7 +4755,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_body()
         if not isinstance(body, dict):
             return {"ok": False, "error": "درخواست نامعتبر است."}
-        server = LICENSE_SERVER  # آدرس سرور فقط از license_config.json می‌آید
+        server = LICENSE_SERVER
         lic_key = str(body.get("license_key") or "").strip()
         mobile = _lic_digits(body.get("mobile") or "")
         nid = _lic_digits(body.get("national_id") or "")
