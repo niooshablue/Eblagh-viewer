@@ -196,6 +196,7 @@ class LicenseError(Exception):
 
 LICENSE_RECORD = [None]
 LICENSE_USER = [""]  # national id of the active license holder
+ACCOUNT_SWITCH = [False]  # wait for the user to choose another account after logout
 _LICENSE_LOCK = threading.RLock()
 LICENSE_MAGIC = b"PRVLIC01"
 LEGACY_LICENSE_MAGIC = b"PRVLIC01"
@@ -325,6 +326,8 @@ def _read_lic_file(path):
 
 
 def _active_user_id():
+    if ACCOUNT_SWITCH[0]:
+        return ""
     if LICENSE_USER[0]:
         return LICENSE_USER[0]
     try:
@@ -371,6 +374,9 @@ def save_license(record, nid=None):
 
 
 def load_license_record(nid=None):
+    explicit_nid = nid is not None and bool(str(nid).strip())
+    if not explicit_nid and ACCOUNT_SWITCH[0]:
+        return None
     nid = _lic_user_id(nid or LICENSE_USER[0] or _active_user_id())
     path = _lic_file_for(nid) if nid else None
     rec = _read_lic_file(path) if path and path.exists() else None
@@ -815,6 +821,7 @@ def activate_license(server, license_key, mobile, nid):
         _set_active_user(nid)
         LICENSE_RECORD[0] = record
         _set_license_info(record)
+        ACCOUNT_SWITCH[0] = False
         if prev and prev != nid:
             _clear_session_and_state()
     return record
@@ -879,6 +886,22 @@ def _clear_session_and_state():
         pass
 
 
+def logout_active_user():
+    """End the SSO session and ask for another account without deleting licenses."""
+    with _LICENSE_LOCK:
+        ACCOUNT_SWITCH[0] = True
+        try:
+            save_persistent_cache()
+        except Exception:
+            pass
+        _clear_session_and_state()
+        LICENSE_RECORD[0] = None
+        _set_active_user("")
+        LICENSE_INFO.clear()
+        LICENSE_INFO.update({"valid": False})
+    return {"ok": True, "message": "از حساب کاربری خارج شدید."}
+
+
 def select_license_user(nid):
     """Make nid the active user if he has a stored license. Loads his cache."""
     nid = _lic_user_id(nid)
@@ -911,6 +934,7 @@ def select_license_user(nid):
                 _set_license_info(rec, error=str(exc), offline=True)
         load_persistent_cache()
         load_targets()
+        ACCOUNT_SWITCH[0] = False
         return rec
 
 
@@ -2888,7 +2912,7 @@ def caselist_fetch(from_date, to_date, page_size=100, page_number=1, mode="activ
 
 
 def caselist_auto_first(mode="active"):
-    """بازیابی خودکار بار اول: پرونده‌های مختومه نشده ۳ سال اخیر (صفحه اول)."""
+    """بازیابی خودکار بار اول: پرونده‌های مختومه نشده ۲ سال اخیر (صفحه اول)."""
     mode = _caselist_mode(mode)
     conn = TARGET_STATE.get("caselist") or {}
     if not conn.get("ok"):
@@ -2907,7 +2931,7 @@ def caselist_auto_first(mode="active"):
         CASELIST.busy = True
     try:
         to_date = persian_today_str()
-        from_date = persian_days_ago_years_str(3)
+        from_date = persian_days_ago_years_str(2)
         res = caselist_fetch(from_date, to_date, 100, 1, mode)
         if res.get("ok"):
             with STATE_LOCK:
@@ -3955,9 +3979,8 @@ def enotice_for_case(case_no, view_from="", view_to=""):
             res = dict(saved["result"])
             items = [dict(x) for x in (res.get("items") or []) if isinstance(x, dict)]
             for _d in items:
-                _d.pop("is_new", None)
-            new_ids = _enotice_flag_new(items)
-            res.update({"items": items, "new_ids": new_ids, "new_count": len(new_ids),
+                _d["is_new"] = False
+            res.update({"items": items, "new_ids": [], "new_count": 0,
                         "cached": True, "offline": True,
                         "saved_at_str": saved.get("saved_at_str", ""),
                         "note": "ارتباط با سامانه ابلاغ برقرار نشد؛ اطلاعات ذخیره‌شده نشان داده می‌شود. " + (err_view or err_new or "")})
@@ -3976,9 +3999,10 @@ def enotice_for_case(case_no, view_from="", view_to=""):
                 continue
             docs.append(_enotice_brief(doc))
     docs.sort(key=lambda d: (d.get("web_date") or "", d.get("object_id") or 0), reverse=True)
-    new_ids = _enotice_flag_new(docs)
+    for doc in docs:
+        doc["is_new"] = False
     result = {"ok": True, "case_no": case_no, "items": docs,
-              "count": len(docs), "new_ids": new_ids, "new_count": len(new_ids),
+              "count": len(docs), "new_ids": [], "new_count": 0,
               "range": {"from": view_from, "to": view_to},
               "cached": False, "offline": False}
     DISK_CACHE["enotice_case"][case_no] = {
@@ -4397,7 +4421,7 @@ class Handler(BaseHTTPRequestHandler):
                     "terms": {"accepted": bool((user_terms_payload()).get("accepted")),
                               "version": TERMS_VERSION},
                     "defaults": {
-                        "cl_from": persian_days_ago_years_str(3),
+                        "cl_from": persian_days_ago_years_str(2),
                         "cl_to": persian_today_str(),
                     },
                     "caselist": {"has_data": bool(CASELIST.records),
@@ -4568,6 +4592,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/login/forget":
             clear_saved_password()
             self._json({"ok": True, "has": False})
+            return
+        if path == "/api/auth/logout":
+            self._json(logout_active_user())
             return
         if path == "/api/app/exit":
             self._json({"ok": True, "message": "برنامه بسته می‌شود."})
@@ -5377,6 +5404,18 @@ COMMON_JS = r"""
     if (subEl) { subEl.classList.remove('warn'); subEl.textContent = 'لطفاً صبر کنید'; }
     if (busyEl) busyEl.classList.add('hidden');
   };
+  window.logoutAccount = async function(btn){
+    if (btn) btn.disabled = true;
+    try {
+      var r = await fetch('/api/auth/logout', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+      var d = await r.json();
+      if (!d.ok) throw new Error(d.error || 'خروج از حساب ناموفق بود.');
+      window.location.href = '/';
+    } catch(e) {
+      alert('خروج از حساب ممکن نشد: ' + (e.message || e));
+      if (btn) btn.disabled = false;
+    }
+  };
   window.cRefreshUserPrefs = async function(){
     try {
       var r = await fetch('/api/settings');
@@ -5657,7 +5696,7 @@ __BASE_CSS__
       <button class="icon-btn" type="button" onclick="openSettings()">⚙️ تنظیمات</button>
       <button class="icon-btn" type="button" onclick="openTerms(false)">📜 قوانین</button>
       <a class="icon-btn" id="buyBtn" href="#" target="_blank" rel="noopener">🛒 خرید</a>
-      <a class="icon-btn primary" href="/caselist">🗂️ لیست پرونده‌ها</a>
+      <button class="icon-btn" type="button" onclick="logoutAccount(this)">↩️ خروج از حساب</button>
       <button class="icon-btn exit-btn" onclick="closeApp()">✖ بستن</button>
     </div>
   </header>
@@ -5747,7 +5786,7 @@ __BASE_CSS__
 
   <div class="step hidden" id="fetchStep">
     <h2><span class="step-num">2</span>دریافت لیست پرونده‌ها</h2>
-    <p>ورود به سامانه لیست پرونده‌ها انجام شد. در اولین اجرا، پرونده‌های <b>مختومه نشده</b> ۳ سال اخیر به‌طور خودکار دریافت می‌شود. حالت پیش‌فرض «مختومه نشده‌ها» است. بعد می‌توانید مختومه شده‌ها یا کل پرونده‌ها را انتخاب کنید و دوباره دریافت را اجرا کنید. هر صفحه حداکثر ۱۰۰ پرونده دارد و صفحه‌های بعدی را در صفحه «لیست پرونده‌ها» ببینید.</p>
+    <p>ورود به سامانه لیست پرونده‌ها انجام شد. در اولین اجرا، پرونده‌های <b>مختومه نشده</b> ۲ سال اخیر به‌طور خودکار دریافت می‌شود. حالت پیش‌فرض «مختومه نشده‌ها» است. بعد می‌توانید مختومه شده‌ها یا کل پرونده‌ها را انتخاب کنید و دوباره دریافت را اجرا کنید. هر صفحه حداکثر ۱۰۰ پرونده دارد و صفحه‌های بعدی را در صفحه «لیست پرونده‌ها» ببینید.</p>
     <p>ℹ️ تذکر: در صورت باز شدن جزییات هر پرونده، اطلاعات آن (وقت نظارت و وقت رسیدگی) در تقویم ثبت می‌شود.</p>
     <div class="form-row">
       <div class="field"><label>نوع پرونده</label><select class="mini" id="clMode" style="width:190px">
@@ -6119,9 +6158,9 @@ async function autoFirstCaseList(){
   const clBtn=document.getElementById('caselistBtn');
   if(!st) return;
   st.className='status busy';
-  st.innerHTML='<span class="spinner"></span>در حال دریافت خودکار پرونده‌های مختومه نشده ۳ سال اخیر...';
+  st.innerHTML='<span class="spinner"></span>در حال دریافت خودکار پرونده‌های مختومه نشده ۲ سال اخیر...';
   if(btn) btn.disabled=true;
-  busyShow('در حال دریافت پرونده‌های مختومه نشده ۳ سال اخیر...', 'این کار فقط بار اول انجام می‌شود');
+  busyShow('در حال دریافت پرونده‌های مختومه نشده ۲ سال اخیر...', 'این کار فقط بار اول انجام می‌شود');
   try{
     const r=await fetch('/api/caselist/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'active'})});
     const d=await r.json();
@@ -6129,7 +6168,7 @@ async function autoFirstCaseList(){
       st.className='status ok';
       st.textContent = d.skipped
         ? ('✓ ' + (d.count||0) + ' پرونده ذخیره‌شده موجود است (کل: ' + (d.total||0) + ').')
-        : ('✓ ' + (d.count||0) + ' پرونده مختومه نشده ۳ سال اخیر به‌طور خودکار دریافت شد (کل: ' + (d.total||0) + (d.total_pages>1?('، ' + d.total_pages + ' صفحه'):'') + ').');
+        : ('✓ ' + (d.count||0) + ' پرونده مختومه نشده ۲ سال اخیر به‌طور خودکار دریافت شد (کل: ' + (d.total||0) + (d.total_pages>1?('، ' + d.total_pages + ' صفحه'):'') + ').');
       if(clBtn) clBtn.classList.remove('hidden');
     } else if(d.busy){
       st.className='status wait'; st.textContent='دریافت لیست در حال انجام است. کمی بعد نتیجه را ببینید.';
@@ -6412,11 +6451,11 @@ __BASE_CSS__
     </nav>
     <div class="app-actions">
       <span class="mode-badge" id="modeBadgeCase">⏳ در حال بررسی…</span>
-      <button class="ghost-btn hidden" id="noticesBtn" onclick="openNotices()">📨 ابلاغ‌های من<span class="nbadge hidden" id="noticeBadge">0</span></button>
       <button class="icon-btn" type="button" id="refreshBtn">🔄 بروزرسانی</button>
       <button class="icon-btn" type="button" id="themeBtn">🌙 تم</button>
       <button class="icon-btn" type="button" onclick="openSettings()">⚙️ تنظیمات</button>
       <button class="icon-btn" type="button" onclick="openTerms(false)">📜 قوانین</button>
+      <button class="icon-btn" type="button" onclick="logoutAccount(this)">↩️ خروج از حساب</button>
       <button class="icon-btn exit-btn" onclick="closeAppPage()">✖ بستن</button>
     </div>
   </header>
@@ -6681,7 +6720,7 @@ async function refreshNotices(force){
       NOTICES.items=d.items||[]; NOTICES.count=d.count||0;
       NOTICES.newCount=d.new_count||0;
       noticeIndex(); nBadge(NOTICES.newCount); NOTICES.on=true;
-      document.getElementById('noticesBtn').classList.remove('hidden');
+      document.getElementById('noticesBtn')?.classList.remove('hidden');
     } else {
       NOTICES.error=d.error||'خطا';
     }
@@ -6797,7 +6836,8 @@ async function openCaseNotices(){
       // یادداشت آفلاین کنار فهرست نشان داده می‌شود
       window.__caseNoticeNote=d.note;
     } else { window.__caseNoticeNote=''; }
-    renderNoticeList(d.items||[],'📨 ابلاغ‌های پرونده '+caseNo,false,false,d.range);
+    const items=(d.items||[]).map(x=>Object.assign({},x,{is_new:false}));
+    renderNoticeList(items,'📨 ابلاغ‌های پرونده '+caseNo,false,false,d.range);
     if(window.__caseNoticeNote){
       const note=document.createElement('div'); note.className='note-box'; note.textContent='ℹ️ '+window.__caseNoticeNote;
       document.getElementById('noticeBody').insertBefore(note, document.getElementById('noticeBody').firstChild);
@@ -6894,7 +6934,7 @@ async function initNotices(){
     const want=!!(s.targets&&s.targets.enotice);
     NOTICES.wanted=want;
     if(!want) return;
-    document.getElementById('noticesBtn').classList.remove('hidden');
+    document.getElementById('noticesBtn')?.classList.remove('hidden');
     if(s.connected&&s.connected.enotice&&s.connected.enotice.ok) NOTICES.on=true;
     if(NOTICES.on) refreshNotices(true);
   }catch(e){}
@@ -7138,7 +7178,15 @@ async function forceRefresh(){
   const m = state.currentMeta;
   if (!m) return;
   const btn = document.getElementById('refreshFlowBtn');
-  if (btn) btn.classList.add('spinning');
+  if (btn && btn.disabled) return;
+  const label = btn ? btn.querySelector('span') : null;
+  const oldLabel = label ? label.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add('spinning');
+    btn.setAttribute('aria-busy', 'true');
+  }
+  if (label) label.textContent = 'در حال بروزرسانی...';
   try {
     const data = await fetchFlow(m.caseNo, m.subNo, m.personPassword, m.unitName, m.archiveNo, true);
     if (!data.ok) { setFlowBody(`<div class="err-box">❌ ${esc(data.error||'خطا')}</div>`); return; }
@@ -7147,6 +7195,13 @@ async function forceRefresh(){
     setFlowSubtitle(data);
   } catch(e) {
     document.getElementById('modalBody').innerHTML = `<div class="err-box">❌ خطا: ${esc(String(e))}</div>`;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove('spinning');
+      btn.removeAttribute('aria-busy');
+    }
+    if (label) label.textContent = oldLabel || 'بروزرسانی';
   }
 }
 
@@ -7199,9 +7254,11 @@ async function fetchCases(page, mode, silent){
 document.getElementById('modeSel').addEventListener('change',e=>{ fetchCases(1,e.target.value); });
 document.getElementById('refreshBtn').onclick=async()=>{
   const btn=document.getElementById('refreshBtn');
-  if(btn) btn.disabled=true;
+  if(btn && btn.disabled) return;
+  const original=btn ? btn.textContent : '';
+  if(btn){ btn.disabled=true; btn.textContent='⏳ در حال بروزرسانی...'; }
   busyShow('در حال بروزرسانی لیست پرونده‌ها...', 'دریافت دوباره از سامانه یا اطلاعات ذخیره‌شده');
-  try { if(state.from&&state.to) await fetchCases(state.page||1,state.mode,true); else await load(); } finally { busyHide(); if(btn) btn.disabled=false; }
+  try { if(state.from&&state.to) await fetchCases(state.page||1,state.mode,true); else await load(); } finally { busyHide(); if(btn){ btn.disabled=false; btn.textContent=original || '🔄 بروزرسانی'; } }
 };
 document.getElementById('themeBtn').onclick=()=>{const c=document.body.dataset.theme;const n=c==='dark'?'light':'dark';document.body.dataset.theme=n;document.getElementById('themeBtn').textContent=n==='dark'?'🌙 تم':'☀️ تم';try{localStorage.setItem('eblagh-theme',n)}catch(e){}};
 try{const s=localStorage.getItem('eblagh-theme');if(s){document.body.dataset.theme=s;document.getElementById('themeBtn').textContent=s==='dark'?'🌙 تم':'☀️ تم'}}catch(e){}
@@ -7212,7 +7269,7 @@ async function load(){
     let data=await fetchRecords();
     let records=data.records||[];
     if(!records.length){
-      busyShow('در حال دریافت پرونده‌های مختومه نشده ۳ سال اخیر...', 'این کار فقط بار اول انجام می‌شود');
+      busyShow('در حال دریافت پرونده‌های مختومه نشده ۲ سال اخیر...', 'این کار فقط بار اول انجام می‌شود');
       try{
         const ar=await fetch('/api/caselist/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'active'})});
         const ad=await ar.json();
@@ -7297,6 +7354,7 @@ __BASE_CSS__
       <span class="mode-badge" id="modeBadgeNotice">⏳ در حال بررسی…</span>
       <button class="icon-btn" type="button" onclick="openSettings()">⚙️ تنظیمات</button>
       <button class="icon-btn" type="button" onclick="openTerms(false)">📜 قوانین</button>
+      <button class="icon-btn" type="button" onclick="logoutAccount(this)">↩️ خروج از حساب</button>
       <button class="icon-btn" type="button" onclick="closeAppNotice()">✖ بستن</button>
     </div>
   </header>
@@ -7812,6 +7870,7 @@ __BASE_CSS__
       <button class="icon-btn" type="button" id="themeBtn">🌙 تم</button>
       <button class="icon-btn" type="button" onclick="openSettings()">⚙️ تنظیمات</button>
       <button class="icon-btn" type="button" onclick="openTerms(false)">📜 قوانین</button>
+      <button class="icon-btn" type="button" onclick="logoutAccount(this)">↩️ خروج از حساب</button>
       <button class="icon-btn exit-btn" onclick="exitAppNow()">✖ بستن</button>
     </div>
   </header>
@@ -8123,6 +8182,7 @@ def main():
         show_status_window("پیش‌نیازها نصب نیستند.\n\npip install jdatetime")
         return
 
+    ACCOUNT_SWITCH[0] = False
     # active user first, then his cache/targets (multi-user safe)
     try:
         _active = _active_user_id()
